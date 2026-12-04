@@ -18,18 +18,23 @@ For each cell type:
 The pseudobulk values are NOT rank-transformed (that happens later, in get_cis_numpy_files.py, and is
 not used here), so the tails that outlier calling depends on are intact.
 
+A cell type in which fewer than --min-donors donors pass the cell-count floor is skipped: its job
+succeeds, writes only a run summary saying so, and no Z-scores. Z-scores from a few dozen donors are too
+unstable to call outliers from.
+
 No donor is removed for having too many outlier genes. The per-donor counts are written so that
 "global outlier" donors are identified and dropped downstream, where the threshold can be seen.
 
 Outputs, under `{output-dir}`:
 
-    cell_counts.csv                              individual, cell_type, n_cells (all cell types)
+    cell_counts.csv                              individual, cpg_id, cell_type, n_cells (all cell types);
+                                                 reused by later runs into the same output dir
     zscores/{cell_type}_zscores.csv.gz           donors x genes, Z-scores to 4 decimals
     diagnostics/{cell_type}_donor_summary.csv    per donor: n_cells, n_genes, n_abs_z_gt2/3/4, and the
                                                  covariates, to check outlier counts against them
     diagnostics/{cell_type}_gene_summary.csv     per gene: mean, residual SD, R2 of the covariates,
-                                                 n_abs_z_gt3
-    diagnostics/{cell_type}_run_summary.json     donor and gene counts at each filter
+                                                 skewness, n_z_gt3, n_z_lt_minus3
+    diagnostics/{cell_type}_run_summary.json     status (ok or skipped), donor and gene counts at each filter
 
 THE Z-SCORE AND DONOR TABLES ARE INDIVIDUAL-LEVEL DATA and are written to the dataset's main bucket.
 
@@ -49,6 +54,7 @@ import click
 OBS_CSV = 'gs://cpg-tenk10k-test/saige-qtl/300libraries_n1925_adata_obs.csv'
 CELL_TYPE_COL = 'wg2_azimuth_predicted_celltype_l2'
 DROPLET_COL = 'MajoritySinglet_DropletType'
+ID_COLS = ['individual', 'cpg_id']  # obs columns that may hold the donor ID used in the pseudobulk
 Z_THRESHOLDS = (2, 3, 4)
 ALL_CELL_TYPES = (
     'ASDC,B_intermediate,B_memory,B_naive,CD14_Mono,CD16_Mono,CD4_CTL,CD4_Naive,CD4_Proliferating,CD4_TCM,'
@@ -57,16 +63,22 @@ ALL_CELL_TYPES = (
 )
 
 
-def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=False):
+def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=False, min_donors=50):
     """Covariate-corrected Z-scores for one cell type.
 
     expr:        DataFrame, donors x genes, indexed by donor ID
     covariates:  DataFrame of numeric covariates, indexed by donor ID
     n_cells:     Series of cell counts for this cell type, indexed by donor ID
     Returns (z, donor_summary, gene_summary, run_summary). Pure: no I/O, so it can be tested alone.
+    When fewer than min_donors donors pass the cell-count floor, the three tables are None and
+    run_summary['status'] says so: a rare cell type is skipped, not treated as an error.
     """
     import numpy as np
     import pandas as pd
+
+    for name, index in [('pseudobulk', expr.index), ('covariates', covariates.index), ('cell counts', n_cells.index)]:
+        if index.duplicated().any():
+            raise ValueError(f'duplicate donor IDs in the {name}: {list(index[index.duplicated()][:5])}')
 
     summary = {'n_donors_pseudobulk': int(expr.shape[0]), 'n_genes_pseudobulk': int(expr.shape[1])}
 
@@ -77,8 +89,16 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     donors = donors[(n_cells.loc[donors] >= min_cells).to_numpy()]
     summary['min_cells'] = int(min_cells)
     summary['n_donors_kept'] = int(len(donors))
+    summary['min_donors'] = int(min_donors)
+    if len(donors) < min_donors:
+        summary['status'] = f'skipped: {len(donors)} donors have >= {min_cells} cells, fewer than {min_donors}'
+        return None, None, None, summary
+    summary['status'] = 'ok'
 
     expr = expr.loc[donors]
+    non_numeric = [c for c in covariates.columns if not pd.api.types.is_numeric_dtype(covariates[c])]
+    if non_numeric:
+        raise ValueError(f'covariates must be numeric; these are not: {non_numeric}')
     cov = covariates.loc[donors].astype(float)
     if cov.isna().any().any():
         raise ValueError(f'covariates have missing values: {list(cov.columns[cov.isna().any()])}')
@@ -116,7 +136,10 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
             'mean_expr': y.mean(axis=0),
             'residual_sd': resid_sd,
             'r2_covariates': 1 - (resid**2).sum(axis=0) / total_ss,
-            'n_abs_z_gt3': (np.abs(z) > 3).sum(axis=0),
+            # sparse expression gives a long upper tail: many Z > 3, no Z < -3, large positive skew
+            'skewness': (z**3).mean(axis=0),
+            'n_z_gt3': (z > 3).sum(axis=0),
+            'n_z_lt_minus3': (z < -3).sum(axis=0),
         },
     )
 
@@ -129,27 +152,62 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     z = pd.DataFrame(z, index=pd.Index(donors, name='individual'), columns=genes)
     for t in Z_THRESHOLDS:
         summary[f'n_abs_z_gt{t}'] = int((np.abs(z.to_numpy()) > t).sum())
+    summary['n_z_gt3'] = int((z.to_numpy() > 3).sum())
+    summary['n_z_lt_minus3'] = int((z.to_numpy() < -3).sum())
+    summary['expected_abs_z_gt3_if_normal'] = round(0.0027 * z.size, 1)
     summary['median_outlier_genes_per_donor_abs_z_gt3'] = float(donor_summary['n_abs_z_gt3'].median())
+    # negative: donors with fewer cells have more outlier genes, i.e. cell count still drives outlier calls
+    summary['spearman_n_cells_vs_outlier_genes'] = float(
+        donor_summary['n_cells'].corr(donor_summary['n_abs_z_gt3'], method='spearman'),
+    )
     return z, donor_summary, gene_summary, summary
 
 
 def count_cells(obs_csv, out_path, chunksize=1_000_000):
-    """Cells per (individual, cell type) from the concatenated obs table, streamed in chunks."""
+    """Cells per (donor, cell type) from the concatenated obs table, streamed in chunks.
+
+    Both donor ID columns (`individual` and `cpg_id`) are kept when present, because which of them
+    matches the pseudobulk row names is checked against the data in zscores_for_cell_type.
+    """
     import pandas as pd
 
     header = pd.read_csv(obs_csv, nrows=0).columns
-    usecols = [c for c in ['individual', CELL_TYPE_COL, DROPLET_COL] if c in header]
+    id_cols = [c for c in ID_COLS if c in header]
+    if not id_cols or CELL_TYPE_COL not in header:
+        raise ValueError(f'{obs_csv} needs {CELL_TYPE_COL} and one of {ID_COLS}; it has {list(header)}')
+    usecols = id_cols + [CELL_TYPE_COL] + ([DROPLET_COL] if DROPLET_COL in header else [])
     counts = None
     for chunk in pd.read_csv(obs_csv, usecols=usecols, chunksize=chunksize, dtype=str):
         if DROPLET_COL in chunk:
             chunk = chunk[chunk[DROPLET_COL] == 'singlet']
-        part = chunk.groupby(['individual', CELL_TYPE_COL]).size()
+        part = chunk.groupby(id_cols + [CELL_TYPE_COL], dropna=False).size()
         counts = part if counts is None else counts.add(part, fill_value=0)
     counts = counts.astype(int).rename('n_cells').reset_index().rename(columns={CELL_TYPE_COL: 'cell_type'})
+    counts = counts.dropna(subset=['cell_type'])
     # the association uses underscores in cell-type names; make sure the obs labels match
     counts['cell_type'] = counts['cell_type'].str.replace(' ', '_')
     counts.to_csv(out_path, index=False)
-    print(f'{len(counts):,} (individual, cell type) rows -> {out_path}')
+    print(f'{len(counts):,} (donor, cell type) rows -> {out_path}')
+
+
+def cell_counts_for(counts, cell_type, donor_ids):
+    """Cell counts of one cell type, keyed by whichever obs ID column matches the pseudobulk donors."""
+    counts = counts[counts['cell_type'] == cell_type]
+    if counts.empty:
+        raise ValueError(f'no cell counts for {cell_type}')
+    best, best_overlap = None, -1
+    for col in [c for c in ID_COLS if c in counts.columns]:
+        n_cells = counts.dropna(subset=[col]).groupby(col)['n_cells'].sum()
+        overlap = int(n_cells.index.isin(donor_ids).sum())
+        print(f'obs column {col!r}: {overlap} of {len(donor_ids)} pseudobulk donors have a cell count')
+        if overlap > best_overlap:
+            best, best_overlap, best_col = n_cells, overlap, col
+    if best_overlap < 0.9 * len(donor_ids):
+        raise ValueError(
+            f'only {best_overlap} of {len(donor_ids)} pseudobulk donors match an obs ID column. '
+            f'Pseudobulk IDs look like {list(donor_ids[:3])}; obs {best_col} IDs like {list(best.index[:3])}',
+        )
+    return best, best_col
 
 
 def zscores_for_cell_type(
@@ -160,6 +218,7 @@ def zscores_for_cell_type(
     chromosomes,
     min_cells,
     cell_count_covariate,
+    min_donors,
     out_prefix,
 ):
     """Read one cell type's inputs, compute Z-scores, write the outputs."""
@@ -179,10 +238,10 @@ def zscores_for_cell_type(
         raise ValueError(f'genes on more than one chromosome: {list(expr.columns[expr.columns.duplicated()][:5])}')
 
     covariates = pd.read_csv(f'{covariate_dir}/{cell_type}_covariates.csv').set_index('sample_id')
-    counts = pd.read_csv(cell_counts_path)
-    n_cells = counts[counts['cell_type'] == cell_type].set_index('individual')['n_cells']
-    if n_cells.empty:
+    counts = pd.read_csv(cell_counts_path, dtype={c: str for c in ID_COLS})
+    if cell_type not in set(counts['cell_type']):
         raise ValueError(f'no cell counts for {cell_type}: obs labels are {sorted(counts["cell_type"].unique())}')
+    n_cells, id_col = cell_counts_for(counts, cell_type, expr.index)
 
     z, donor_summary, gene_summary, summary = compute_zscores(
         expr,
@@ -190,14 +249,20 @@ def zscores_for_cell_type(
         n_cells,
         min_cells,
         cell_count_covariate,
+        min_donors,
     )
     summary['cell_type'] = cell_type
+    summary['obs_id_column'] = id_col
     print(json.dumps(summary, indent=2))
+    # written for skipped cell types too, so every cell type leaves a record of what happened
+    pd.Series(summary).to_json(f'{out_prefix}/diagnostics/{cell_type}_run_summary.json', indent=2)
+    if z is None:
+        print(f'{cell_type}: {summary["status"]}. No Z-scores written.')
+        return
 
     z.round(4).to_csv(f'{out_prefix}/zscores/{cell_type}_zscores.csv.gz')
     donor_summary.to_csv(f'{out_prefix}/diagnostics/{cell_type}_donor_summary.csv', index=False)
     gene_summary.to_csv(f'{out_prefix}/diagnostics/{cell_type}_gene_summary.csv', index=False)
-    pd.Series(summary).to_json(f'{out_prefix}/diagnostics/{cell_type}_run_summary.json', indent=2)
 
 
 @click.command()
@@ -207,6 +272,12 @@ def zscores_for_cell_type(
 @click.option('--chromosomes', default=','.join(str(i) for i in range(1, 23)), show_default=True)
 @click.option('--obs-csv', default=OBS_CSV, show_default=True, help='Concatenated AnnData obs table')
 @click.option('--min-cells', default=30, show_default=True, help='Drop a donor from a cell type below this')
+@click.option(
+    '--min-donors',
+    default=50,
+    show_default=True,
+    help='Skip a cell type when fewer donors than this pass --min-cells',
+)
 @click.option(
     '--cell-count-covariate/--no-cell-count-covariate',
     default=False,
@@ -223,23 +294,30 @@ def main(
     chromosomes,
     obs_csv,
     min_cells,
+    min_donors,
     cell_count_covariate,
     job_cpu,
     job_memory,
     job_storage,
 ):
     """Per-cell-type covariate-corrected expression Z-scores."""
+    from cpg_utils import to_path
     from cpg_utils.hail_batch import get_batch, image_path, output_path
 
     b = get_batch(name='Expression outlier Z-scores')
     cell_counts_path = output_path('cell_counts.csv')
     out_prefix = cell_counts_path.rsplit('/', 1)[0]
 
-    count_job = b.new_python_job(name='cells per donor per cell type')
-    count_job.image(image_path('scanpy'))
-    count_job.cpu(2)
-    count_job.storage(job_storage)
-    count_job.call(count_cells, obs_csv, cell_counts_path)
+    # the cell-count table does not depend on any option but --obs-csv, so a rerun reuses it
+    count_job = None
+    if to_path(cell_counts_path).exists():
+        print(f'reusing {cell_counts_path}')
+    else:
+        count_job = b.new_python_job(name='cells per donor per cell type')
+        count_job.image(image_path('scanpy'))
+        count_job.cpu(2)
+        count_job.storage(job_storage)
+        count_job.call(count_cells, obs_csv, cell_counts_path)
 
     for cell_type in cell_types.split(','):
         j = b.new_python_job(name=f'Z-scores [{cell_type}]')
@@ -247,7 +325,8 @@ def main(
         j.cpu(job_cpu)
         j.memory(job_memory)
         j.storage(job_storage)
-        j.depends_on(count_job)
+        if count_job:
+            j.depends_on(count_job)
         j.call(
             zscores_for_cell_type,
             cell_type,
@@ -257,6 +336,7 @@ def main(
             chromosomes,
             min_cells,
             cell_count_covariate,
+            min_donors,
             out_prefix,
         )
     b.run(wait=False)
