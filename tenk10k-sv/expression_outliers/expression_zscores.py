@@ -27,7 +27,7 @@ No donor is removed for having too many outlier genes. The per-donor counts are 
 
 Outputs, under `{output-dir}`:
 
-    cell_counts.csv                              individual, cpg_id, cell_type, n_cells (all cell types);
+    cell_counts.{label column}.csv               individual, cpg_id, cell_type, n_cells (all cell types);
                                                  reused by later runs into the same output dir
     zscores/{cell_type}_zscores.csv.gz           donors x genes, Z-scores to 4 decimals
     diagnostics/{cell_type}_donor_summary.csv    per donor: n_cells, n_genes, n_abs_z_gt2/3/4, and the
@@ -52,7 +52,10 @@ All 28 cell types are run unless --cell-types is given.
 import click
 
 OBS_CSV = 'gs://cpg-tenk10k-test/saige-qtl/300libraries_n1925_adata_obs.csv'
-CELL_TYPE_COL = 'wg2_azimuth_predicted_celltype_l2'
+# The per-cell-type AnnData files the pseudobulk was built from are split by the scPred label: in
+# ASDC_chr1.h5ad all 1,133 cells have wg2_scpred_prediction == 'ASDC', but only 531 of them are 'ASDC' in
+# wg2_azimuth_predicted_celltype_l2. Counting by the Azimuth column gives the wrong cells per donor.
+CELL_TYPE_COL = 'wg2_scpred_prediction'
 DROPLET_COL = 'MajoritySinglet_DropletType'
 ID_COLS = ['individual', 'cpg_id']  # obs columns that may hold the donor ID used in the pseudobulk
 Z_THRESHOLDS = (2, 3, 4)
@@ -163,7 +166,7 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     return z, donor_summary, gene_summary, summary
 
 
-def count_cells(obs_csv, out_path, chunksize=1_000_000):
+def count_cells(obs_csv, out_path, cell_type_col=CELL_TYPE_COL, chunksize=1_000_000):
     """Cells per (donor, cell type) from the concatenated obs table, streamed in chunks.
 
     Both donor ID columns (`individual` and `cpg_id`) are kept when present, because which of them
@@ -173,16 +176,16 @@ def count_cells(obs_csv, out_path, chunksize=1_000_000):
 
     header = pd.read_csv(obs_csv, nrows=0).columns
     id_cols = [c for c in ID_COLS if c in header]
-    if not id_cols or CELL_TYPE_COL not in header:
-        raise ValueError(f'{obs_csv} needs {CELL_TYPE_COL} and one of {ID_COLS}; it has {list(header)}')
-    usecols = id_cols + [CELL_TYPE_COL] + ([DROPLET_COL] if DROPLET_COL in header else [])
+    if not id_cols or cell_type_col not in header:
+        raise ValueError(f'{obs_csv} needs {cell_type_col} and one of {ID_COLS}; it has {list(header)}')
+    usecols = id_cols + [cell_type_col] + ([DROPLET_COL] if DROPLET_COL in header else [])
     counts = None
     for chunk in pd.read_csv(obs_csv, usecols=usecols, chunksize=chunksize, dtype=str):
         if DROPLET_COL in chunk:
             chunk = chunk[chunk[DROPLET_COL] == 'singlet']
-        part = chunk.groupby(id_cols + [CELL_TYPE_COL], dropna=False).size()
+        part = chunk.groupby(id_cols + [cell_type_col], dropna=False).size()
         counts = part if counts is None else counts.add(part, fill_value=0)
-    counts = counts.astype(int).rename('n_cells').reset_index().rename(columns={CELL_TYPE_COL: 'cell_type'})
+    counts = counts.astype(int).rename('n_cells').reset_index().rename(columns={cell_type_col: 'cell_type'})
     counts = counts.dropna(subset=['cell_type'])
     # the association uses underscores in cell-type names; make sure the obs labels match
     counts['cell_type'] = counts['cell_type'].str.replace(' ', '_')
@@ -191,23 +194,33 @@ def count_cells(obs_csv, out_path, chunksize=1_000_000):
 
 
 def cell_counts_for(counts, cell_type, donor_ids):
-    """Cell counts of one cell type, keyed by whichever obs ID column matches the pseudobulk donors."""
-    counts = counts[counts['cell_type'] == cell_type]
-    if counts.empty:
-        raise ValueError(f'no cell counts for {cell_type}')
-    best, best_overlap = None, -1
+    """Cell counts of one cell type, keyed by whichever obs ID column matches the pseudobulk donors.
+
+    Two different things can leave a pseudobulk donor without a count, and only the first is an error:
+      - the obs ID column uses another ID scheme: checked against the donors of ALL cell types
+      - the donor has no cell of THIS cell type in the obs table. The pseudobulk was built from AnnData
+        objects that are no longer available, and the obs table does not reproduce their cells exactly,
+        so a donor with a handful of cells there can have none here. Such donors get no count and are
+        dropped by the cell-count floor; the run summary reports how many.
+    """
+    best_col, best_overlap = None, -1
     for col in [c for c in ID_COLS if c in counts.columns]:
-        n_cells = counts.dropna(subset=[col]).groupby(col)['n_cells'].sum()
-        overlap = int(n_cells.index.isin(donor_ids).sum())
-        print(f'obs column {col!r}: {overlap} of {len(donor_ids)} pseudobulk donors have a cell count')
+        overlap = int(donor_ids.isin(counts[col].dropna().unique()).sum())
+        print(f'obs column {col!r}: {overlap} of {len(donor_ids)} pseudobulk donors are in the obs table')
         if overlap > best_overlap:
-            best, best_overlap, best_col = n_cells, overlap, col
+            best_col, best_overlap = col, overlap
     if best_overlap < 0.9 * len(donor_ids):
         raise ValueError(
-            f'only {best_overlap} of {len(donor_ids)} pseudobulk donors match an obs ID column. '
-            f'Pseudobulk IDs look like {list(donor_ids[:3])}; obs {best_col} IDs like {list(best.index[:3])}',
+            f'only {best_overlap} of {len(donor_ids)} pseudobulk donors are in the obs table under any ID column. '
+            f'Pseudobulk IDs look like {list(donor_ids[:3])}; obs {best_col} IDs like {list(counts[best_col][:3])}',
         )
-    return best, best_col
+    counts = counts[counts['cell_type'] == cell_type].dropna(subset=[best_col])
+    if counts.empty:
+        raise ValueError(f'no cell counts for {cell_type}')
+    n_cells = counts.groupby(best_col)['n_cells'].sum()
+    n_without = int((~donor_ids.isin(n_cells.index)).sum())
+    print(f'{n_without} of {len(donor_ids)} pseudobulk donors have no {cell_type} cell in the obs table')
+    return n_cells, best_col
 
 
 def zscores_for_cell_type(
@@ -271,6 +284,12 @@ def zscores_for_cell_type(
 @click.option('--cell-types', default=ALL_CELL_TYPES, help='Comma-separated cell types [default: all 28]')
 @click.option('--chromosomes', default=','.join(str(i) for i in range(1, 23)), show_default=True)
 @click.option('--obs-csv', default=OBS_CSV, show_default=True, help='Concatenated AnnData obs table')
+@click.option(
+    '--cell-type-col',
+    default=CELL_TYPE_COL,
+    show_default=True,
+    help='obs column holding the cell-type label the pseudobulk was split by',
+)
 @click.option('--min-cells', default=30, show_default=True, help='Drop a donor from a cell type below this')
 @click.option(
     '--min-donors',
@@ -293,6 +312,7 @@ def main(
     cell_types,
     chromosomes,
     obs_csv,
+    cell_type_col,
     min_cells,
     min_donors,
     cell_count_covariate,
@@ -305,7 +325,8 @@ def main(
     from cpg_utils.hail_batch import get_batch, image_path, output_path
 
     b = get_batch(name='Expression outlier Z-scores')
-    cell_counts_path = output_path('cell_counts.csv')
+    # named by label column, so a table counted from another column is never reused by mistake
+    cell_counts_path = output_path(f'cell_counts.{cell_type_col}.csv')
     out_prefix = cell_counts_path.rsplit('/', 1)[0]
 
     # the cell-count table does not depend on any option but --obs-csv, so a rerun reuses it
@@ -317,7 +338,7 @@ def main(
         count_job.image(image_path('scanpy'))
         count_job.cpu(2)
         count_job.storage(job_storage)
-        count_job.call(count_cells, obs_csv, cell_counts_path)
+        count_job.call(count_cells, obs_csv, cell_counts_path, cell_type_col)
 
     for cell_type in cell_types.split(','):
         j = b.new_python_job(name=f'Z-scores [{cell_type}]')
