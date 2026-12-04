@@ -13,7 +13,11 @@ For each cell type:
        per-cell-type covariate file. --cell-count-covariate adds ln(cell count); it is off by default
        because cell count mainly affects the variance of pseudobulk, which step 2 handles, and
        published outlier studies do not use it
-    4. scale each gene's residuals to unit variance: that is the Z-score
+    4. divide each residual by an SD that depends on the donor's cell count: that is the Z-score.
+       A pseudobulk value is a mean over cells, so its variance is (between-donor variance) +
+       (within-donor variance) / (cell count). Both terms are estimated per gene. With one SD per gene
+       instead ("plain" Z), donors with few cells collect most of the outliers: in the first BioHEART
+       run the correlation between cell count and outlier genes per donor was -0.75 to -0.93
 
 The pseudobulk values are NOT rank-transformed (that happens later, in get_cis_numpy_files.py, and is
 not used here), so the tails that outlier calling depends on are intact.
@@ -29,7 +33,8 @@ Outputs, under `{output-dir}`:
 
     cell_counts.{label column}.csv               individual, cpg_id, cell_type, n_cells (all cell types);
                                                  reused by later runs into the same output dir
-    zscores/{cell_type}_zscores.csv.gz           donors x genes, Z-scores to 4 decimals
+    zscores/{cell_type}_zscores.csv.gz           donors x genes, cell-count-aware Z-scores to 4 decimals
+    zscores_plain/{cell_type}_zscores.csv.gz     the same with one SD per gene, for comparison only
     diagnostics/{cell_type}_donor_summary.csv    per donor: n_cells, n_genes, n_abs_z_gt2/3/4, and the
                                                  covariates, to check outlier counts against them
     diagnostics/{cell_type}_gene_summary.csv     per gene: mean, residual SD, R2 of the covariates,
@@ -72,8 +77,9 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     expr:        DataFrame, donors x genes, indexed by donor ID
     covariates:  DataFrame of numeric covariates, indexed by donor ID
     n_cells:     Series of cell counts for this cell type, indexed by donor ID
-    Returns (z, donor_summary, gene_summary, run_summary). Pure: no I/O, so it can be tested alone.
-    When fewer than min_donors donors pass the cell-count floor, the three tables are None and
+    Returns (z, z_plain, donor_summary, gene_summary, run_summary). z is scaled by a variance that
+    depends on each donor's cell count; z_plain uses one SD per gene. Pure: no I/O.
+    When fewer than min_donors donors pass the cell-count floor, the four tables are None and
     run_summary['status'] says so: a rare cell type is skipped, not treated as an error.
     """
     import numpy as np
@@ -95,7 +101,7 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     summary['min_donors'] = int(min_donors)
     if len(donors) < min_donors:
         summary['status'] = f'skipped: {len(donors)} donors have >= {min_cells} cells, fewer than {min_donors}'
-        return None, None, None, summary
+        return None, None, None, None, summary
     summary['status'] = 'ok'
 
     expr = expr.loc[donors]
@@ -130,19 +136,46 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     beta, *_ = np.linalg.lstsq(x, y, rcond=None)
     resid = y - x @ beta
     resid_sd = np.sqrt((resid**2).sum(axis=0) / dof)
-    z = resid / resid_sd
+    z_plain = resid / resid_sd
+
+    # Cell-count-aware scaling. A pseudobulk value is a mean over the donor's cells, so its variance is
+    #     var(donor i, gene g) = between_g + within_g / n_cells_i
+    # (real differences between donors, plus the sampling noise of averaging n cells). One SD per gene
+    # ignores the second term, so donors with few cells are called outliers for being noisy. Both terms
+    # are estimated per gene by least squares of the squared residuals on [1, 1 / n_cells], kept
+    # non-negative, and each residual is divided by its own donor's SD.
+    w = 1.0 / n_cells.loc[donors].to_numpy(dtype=float)
+    r2 = resid**2
+    w_c = w - w.mean()
+    within = (w_c[:, None] * r2).sum(axis=0) / (w_c**2).sum()
+    between = r2.mean(axis=0) - within * w.mean()
+    neg_within = within < 0  # no sign of sampling noise: fall back to one variance for every donor
+    within[neg_within] = 0.0
+    between[neg_within] = r2.mean(axis=0)[neg_within]
+    neg_between = between < 0  # all sampling noise: variance proportional to 1 / n_cells
+    between[neg_between] = 0.0
+    within[neg_between] = ((w[:, None] * r2).sum(axis=0) / (w**2).sum())[neg_between]
+    z = resid / np.sqrt(between[None, :] + within[None, :] * w[:, None])
+    z = z / np.sqrt((z**2).sum(axis=0) / dof)  # unit variance per gene, same convention as z_plain
 
     total_ss = ((y - y.mean(axis=0)) ** 2).sum(axis=0)
+    w_median = float(np.median(w))
     gene_summary = pd.DataFrame(
         {
             'gene': genes,
             'mean_expr': y.mean(axis=0),
             'residual_sd': resid_sd,
             'r2_covariates': 1 - (resid**2).sum(axis=0) / total_ss,
+            'var_between_donors': between,
+            'var_within_per_cell': within,
+            # share of a typical donor's variance that is sampling noise from its cell count
+            'frac_var_sampling_at_median_cells': within * w_median / (between + within * w_median),
             # sparse expression gives a long upper tail: many Z > 3, no Z < -3, large positive skew
             'skewness': (z**3).mean(axis=0),
             'n_z_gt3': (z > 3).sum(axis=0),
             'n_z_lt_minus3': (z < -3).sum(axis=0),
+            'plain_n_z_gt3': (z_plain > 3).sum(axis=0),
+            'plain_n_z_lt_minus3': (z_plain < -3).sum(axis=0),
         },
     )
 
@@ -150,20 +183,29 @@ def compute_zscores(expr, covariates, n_cells, min_cells, cell_count_covariate=F
     donor_summary['n_genes'] = len(genes)
     for t in Z_THRESHOLDS:
         donor_summary[f'n_abs_z_gt{t}'] = (np.abs(z) > t).sum(axis=1)
+    donor_summary['plain_n_abs_z_gt3'] = (np.abs(z_plain) > 3).sum(axis=1)
     donor_summary = donor_summary.join(cov.reset_index(drop=True))
 
-    z = pd.DataFrame(z, index=pd.Index(donors, name='individual'), columns=genes)
     for t in Z_THRESHOLDS:
-        summary[f'n_abs_z_gt{t}'] = int((np.abs(z.to_numpy()) > t).sum())
-    summary['n_z_gt3'] = int((z.to_numpy() > 3).sum())
-    summary['n_z_lt_minus3'] = int((z.to_numpy() < -3).sum())
+        summary[f'n_abs_z_gt{t}'] = int((np.abs(z) > t).sum())
     summary['expected_abs_z_gt3_if_normal'] = round(0.0027 * z.size, 1)
-    summary['median_outlier_genes_per_donor_abs_z_gt3'] = float(donor_summary['n_abs_z_gt3'].median())
-    # negative: donors with fewer cells have more outlier genes, i.e. cell count still drives outlier calls
-    summary['spearman_n_cells_vs_outlier_genes'] = float(
-        donor_summary['n_cells'].corr(donor_summary['n_abs_z_gt3'], method='spearman'),
+    summary['median_frac_var_sampling_at_median_cells'] = float(
+        gene_summary['frac_var_sampling_at_median_cells'].median(),
     )
-    return z, donor_summary, gene_summary, summary
+    # the same four numbers for the cell-count-aware Z (no prefix) and the one-SD-per-gene Z (plain_)
+    for prefix, zz, col in [('', z, 'n_abs_z_gt3'), ('plain_', z_plain, 'plain_n_abs_z_gt3')]:
+        summary[f'{prefix}n_z_gt3'] = int((zz > 3).sum())
+        summary[f'{prefix}n_z_lt_minus3'] = int((zz < -3).sum())
+        summary[f'{prefix}median_outlier_genes_per_donor_abs_z_gt3'] = float(donor_summary[col].median())
+        # negative: donors with fewer cells have more outlier genes, i.e. cell count drives outlier calls
+        summary[f'{prefix}spearman_n_cells_vs_outlier_genes'] = float(
+            donor_summary['n_cells'].corr(donor_summary[col], method='spearman'),
+        )
+
+    index = pd.Index(donors, name='individual')
+    z = pd.DataFrame(z, index=index, columns=genes)
+    z_plain = pd.DataFrame(z_plain, index=index, columns=genes)
+    return z, z_plain, donor_summary, gene_summary, summary
 
 
 def count_cells(obs_csv, out_path, cell_type_col=CELL_TYPE_COL, chunksize=1_000_000):
@@ -256,7 +298,7 @@ def zscores_for_cell_type(
         raise ValueError(f'no cell counts for {cell_type}: obs labels are {sorted(counts["cell_type"].unique())}')
     n_cells, id_col = cell_counts_for(counts, cell_type, expr.index)
 
-    z, donor_summary, gene_summary, summary = compute_zscores(
+    z, z_plain, donor_summary, gene_summary, summary = compute_zscores(
         expr,
         covariates,
         n_cells,
@@ -274,6 +316,7 @@ def zscores_for_cell_type(
         return
 
     z.round(4).to_csv(f'{out_prefix}/zscores/{cell_type}_zscores.csv.gz')
+    z_plain.round(4).to_csv(f'{out_prefix}/zscores_plain/{cell_type}_zscores.csv.gz')
     donor_summary.to_csv(f'{out_prefix}/diagnostics/{cell_type}_donor_summary.csv', index=False)
     gene_summary.to_csv(f'{out_prefix}/diagnostics/{cell_type}_gene_summary.csv', index=False)
 
