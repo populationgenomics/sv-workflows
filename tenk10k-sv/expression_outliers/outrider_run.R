@@ -2,8 +2,7 @@
 # Step 3 of the expression outlier analysis: OUTRIDER on one cell type's summed counts.
 #
 # Launched by outrider_runner.py, which embeds this file in the job. Tested on synthetic counts with
-# OUTRIDER 1.28.1 (both implementations); the CPG image has 1.18.1, so the first real run should still be
-# one small cell type.
+# OUTRIDER 1.18.1 (the CPG image's version) and 1.28.1, both implementations. Not yet run on real data.
 #
 # Input:  the 22 per-chromosome sum_counts files of one cell type (gene_expression_stats.py), each one row
 #         per donor: individual, n_cells, total_counts, then the summed raw count of every gene.
@@ -26,6 +25,8 @@ suppressPackageStartupMessages({
 args <- commandArgs(trailingOnly = TRUE)
 stopifnot(length(args) == 7)
 files <- readLines(args[1])
+missing_files <- files[!file.exists(files)]
+if (length(missing_files)) stop("input files not found: ", paste(head(missing_files, 3), collapse = ", "))
 out <- args[2]
 min_cells <- as.integer(args[3])
 min_median_count <- as.numeric(args[4])
@@ -87,7 +88,8 @@ oht_encoding_dim <- function(ods) {
   ods <- estimateSizeFactors(ods)
   norm <- t(t(counts(ods, normalized = FALSE)) / sizeFactors(ods))
   l <- log2((norm + 1) / (rowMeans(norm) + 1))
-  z <- (l - rowMeans(l)) / apply(l, 1, sd)
+  s <- apply(l, 1, sd)
+  z <- ((l - rowMeans(l)) / s)[s > 0, , drop = FALSE] # a gene with no variation would give NaN and break svd
   if (ncol(z) > nrow(z)) z <- t(z)
   sv <- svd(z)$d
   beta <- ncol(z) / nrow(z)

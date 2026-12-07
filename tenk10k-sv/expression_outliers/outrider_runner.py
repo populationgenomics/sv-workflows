@@ -33,8 +33,8 @@ analysis-runner --dataset "tenk10k" --access-level "full" \
     --sum-counts-dir=gs://cpg-tenk10k-main/sv/expression_outliers/bioheart_n968/v1/sum_counts \
     --cell-types=NK_CD56bright --implementation=pca
 
-Run one small cell type first (as above): the R script is tested on synthetic counts with OUTRIDER
-1.28.1, not with the image's 1.18.1 and not on real data.
+Run one small cell type first (as above): the job is tested on synthetic counts with OUTRIDER 1.18.1
+and 1.28.1, not on real data.
 """
 
 import os
@@ -55,9 +55,12 @@ def build_command(r_source, files, out, min_cells, min_median_count, implementat
         'set -euo pipefail\n'
         'Rscript -e \'for (p in c("OUTRIDER", "data.table", "BiocParallel")) '
         'if (!requireNamespace(p, quietly = TRUE)) stop("this image has no R package ", p)\'\n'
-        'mkdir -p work && cd work\n'
+        # work on the job's storage volume, not the container's small root filesystem: the results table and
+        # the fitted object are large, and R's temporary files go wherever TMPDIR points
+        'mkdir -p "${BATCH_TMPDIR}/work" && cd "${BATCH_TMPDIR}/work" && export TMPDIR="${BATCH_TMPDIR}/work"\n'
         f"cat > outrider_run.R <<'__R_EOF__'\n{r_source}\n__R_EOF__\n"
-        f"cat > files.txt <<'__LIST_EOF__'\n{file_list}\n__LIST_EOF__\n"
+        # unquoted delimiter: Batch gives input paths as ${BATCH_TMPDIR}/..., which the shell must expand
+        f'cat > files.txt <<__LIST_EOF__\n{file_list}\n__LIST_EOF__\n'
         f'Rscript outrider_run.R files.txt out {min_cells} {min_median_count} {implementation} {q} {cores}\n'
         + ''.join(f'mv out.{suffix} {out[key]}\n' for key, suffix in OUTPUTS.items())
     )
